@@ -101,18 +101,13 @@ def lambda_handler(event, context):
     
     role_arn = "arn:aws:iam::{}:role/authorizer-access-role".format(aws_account_id)
     
-    assumed_role = sts_client.assume_role(
-        RoleArn=role_arn,
-        RoleSessionName="tenant-aware-session",
-        Policy=iam_policy,
-    )
-    credentials = assumed_role["Credentials"]
-
-    #pass sts credentials to lambda
+    # Security Fix: Instead of passing temporary credentials through the authorizer context
+    # (which exposes them in logs and error messages), we pass only the role ARN and policy.
+    # Lambda functions will assume the role themselves using these parameters.
+    # This prevents credential exposure while maintaining the same security model.
     context = {
-        'accesskey': credentials['AccessKeyId'], # $context.authorizer.key -> value
-        'secretkey' : credentials['SecretAccessKey'],
-        'sessiontoken' : credentials["SessionToken"],
+        'roleArn': role_arn,
+        'iamPolicy': iam_policy,
         'userName': user_name,
         'tenantId': tenant_id,
         'userPoolId': userpool_id,

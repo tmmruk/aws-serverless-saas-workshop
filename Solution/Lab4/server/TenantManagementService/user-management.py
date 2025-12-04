@@ -20,9 +20,117 @@ table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')
 
 user_pool_id = os.environ['TENANT_USER_POOL_ID']
 
+# Security: Maximum payload size (1MB) to prevent DoS attacks
+MAX_PAYLOAD_SIZE = 1024 * 1024
+
+def validate_tenant_admin_user_schema(data):
+    """
+    Validates tenant admin user data structure and types to prevent type confusion attacks.
+    """
+    required_fields = ['tenantId', 'tenantEmail']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types
+    if not isinstance(data['tenantId'], str):
+        raise ValueError("Field 'tenantId' must be a string")
+    if not isinstance(data['tenantEmail'], str):
+        raise ValueError("Field 'tenantEmail' must be a string")
+    
+    # Return sanitized data with all fields
+    return data
+
+def validate_user_schema(data):
+    """
+    Validates user data structure and types to prevent type confusion attacks.
+    """
+    required_fields = ['userName', 'userEmail', 'userRole']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types
+    if not isinstance(data['userName'], str):
+        raise ValueError("Field 'userName' must be a string")
+    if not isinstance(data['userEmail'], str):
+        raise ValueError("Field 'userEmail' must be a string")
+    if not isinstance(data['userRole'], str):
+        raise ValueError("Field 'userRole' must be a string")
+    
+    # Return sanitized data
+    return data
+
+def validate_user_update_schema(data):
+    """
+    Validates user update data structure and types.
+    """
+    required_fields = ['userEmail', 'userRole']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types
+    if not isinstance(data['userEmail'], str):
+        raise ValueError("Field 'userEmail' must be a string")
+    if not isinstance(data['userRole'], str):
+        raise ValueError("Field 'userRole' must be a string")
+    
+    # Return sanitized data
+    return data
+
+def parse_and_validate_json(event, schema_validator):
+    """
+    Safely parses and validates JSON payload.
+    
+    Security improvements:
+    - Validates payload size before parsing
+    - Handles malformed JSON gracefully
+    - Validates against schema
+    - Prevents type confusion attacks
+    """
+    try:
+        # Security: Check payload size to prevent DoS through large payloads
+        body = event.get('body', '')
+        if len(body) > MAX_PAYLOAD_SIZE:
+            raise ValueError(f"Payload size exceeds maximum allowed size of {MAX_PAYLOAD_SIZE} bytes")
+        
+        # Security: Parse JSON safely without object_hook
+        data = json.loads(body)
+        
+        # Security: Validate schema and sanitize data
+        validated_data = schema_validator(data)
+        
+        return validated_data
+        
+    except json.JSONDecodeError as e:
+        logger.error(f"Invalid JSON format: {str(e)}")
+        raise ValueError(f"Invalid JSON format: {str(e)}")
+    except ValueError as e:
+        logger.error(f"Validation error: {str(e)}")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error parsing payload: {str(e)}")
+        raise ValueError(f"Error processing request payload: {str(e)}")
+
 def create_tenant_admin_user(event, context):
     app_client_id = os.environ['TENANT_APP_CLIENT_ID']
-    tenant_details = json.loads(event['body'])
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        tenant_details = parse_and_validate_json(event, validate_tenant_admin_user_schema)
+    except ValueError as e:
+        logger.error(f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.error(f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
+    
     tenant_id = tenant_details['tenantId']
     logger.info(tenant_details)
 
@@ -48,11 +156,18 @@ def create_user(event, context):
     
     tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']
-
-    user_details = json.loads(event['body'])
+    
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        user_details = parse_and_validate_json(event, validate_user_schema)
+    except ValueError as e:
+        logger.log_with_tenant_context(event, f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.log_with_tenant_context(event, f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
 
     tracer.put_annotation(key="TenantId", value=tenant_id)
-    
     logger.log_with_tenant_context(event, "Request received to create new user")
     
     if (auth_manager.isSystemAdmin(user_role)):
@@ -166,7 +281,15 @@ def update_user(event, context):
     tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']    
     
-    user_details = json.loads(event['body'])
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        user_details = parse_and_validate_json(event, validate_user_update_schema)
+    except ValueError as e:
+        logger.log_with_tenant_context(event, f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.log_with_tenant_context(event, f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
 
     user_name = event['pathParameters']['username']    
 
