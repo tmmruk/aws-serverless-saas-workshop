@@ -19,6 +19,7 @@ tracer = Tracer()
 
 
 region = os.environ['AWS_REGION']
+sts_client = boto3.client('sts')
 
 #This method has been locked down to be only
 def create_tenant(event, context):
@@ -339,10 +340,23 @@ def __invoke_provision_tenant(update_details, headers, auth, host, stage_name, i
         return "Success invoking provision tenant"
 
 def __getTenantManagementTable(event):
-    accesskey = event['requestContext']['authorizer']['accesskey']
-    secretkey = event['requestContext']['authorizer']['secretkey']
-    sessiontoken = event['requestContext']['authorizer']['sessiontoken']    
-    dynamodb = boto3.resource('dynamodb', aws_access_key_id=accesskey, aws_secret_access_key=secretkey, aws_session_token=sessiontoken)
+    # Security Fix: Assume role using ARN and policy from authorizer context
+    # instead of using pre-generated credentials. This prevents credential exposure
+    # in logs and error messages while maintaining the same security model.
+    role_arn = event['requestContext']['authorizer']['roleArn']
+    iam_policy = event['requestContext']['authorizer']['iamPolicy']
+    
+    assumed_role = sts_client.assume_role(
+        RoleArn=role_arn,
+        RoleSessionName="tenant-aware-session",
+        Policy=iam_policy,
+    )
+    credentials = assumed_role["Credentials"]
+    
+    dynamodb = boto3.resource('dynamodb', 
+                              aws_access_key_id=credentials['AccessKeyId'], 
+                              aws_secret_access_key=credentials['SecretAccessKey'], 
+                              aws_session_token=credentials["SessionToken"])
     table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')#TODO: read table names from env vars
     
     return table_tenant_details

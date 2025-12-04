@@ -2,12 +2,29 @@
 # SPDX-License-Identifier: MIT-0
 
 import json
-import jsonpickle
-import simplejson
+from decimal import Decimal
 
 import boto3
 from aws_requests_auth.aws_auth import AWSRequestsAuth
 from enum import Enum
+
+# Custom JSON encoder to handle Decimal types from DynamoDB
+# This replaces the insecure jsonpickle library which has known security vulnerabilities
+class DecimalEncoder(json.JSONEncoder):
+    """
+    Custom JSON encoder that converts Decimal objects to int or float.
+    This is necessary for DynamoDB operations which return numeric values as Decimal.
+    Security improvement: Using standard json module instead of jsonpickle which can
+    execute arbitrary code during deserialization.
+    """
+    def default(self, obj):
+        if isinstance(obj, Decimal):
+            # Convert to int if there's no decimal component, otherwise to float
+            if obj % 1 == 0:
+                return int(obj)
+            else:
+                return float(obj)
+        return super(DecimalEncoder, self).default(obj)
 
 class StatusCodes(Enum):
     SUCCESS    = 200
@@ -52,10 +69,14 @@ def generate_response(inputObject):
         "body": encode_to_json_object(inputObject),
     }
 
-def  encode_to_json_object(inputObject):
-    jsonpickle.set_encoder_options('simplejson', use_decimal=True, sort_keys=True)
-    jsonpickle.set_preferred_backend('simplejson')
-    return jsonpickle.encode(inputObject, unpicklable=False, use_decimal=True)
+def encode_to_json_object(inputObject):
+    """
+    Safely encode objects to JSON string using standard json library.
+    Uses DecimalEncoder to handle Decimal types from DynamoDB.
+    Security improvement: Replaced jsonpickle (which has deserialization vulnerabilities)
+    with standard json.dumps() and a custom encoder for Decimal types.
+    """
+    return json.dumps(inputObject, cls=DecimalEncoder, sort_keys=True)
 
 
 def get_auth(host, region):

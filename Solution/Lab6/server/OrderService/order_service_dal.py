@@ -18,6 +18,7 @@ from boto3.dynamodb.conditions import Key
 is_pooled_deploy = os.environ['IS_POOLED_DEPLOY']
 table_name = os.environ['ORDER_TABLE_NAME']
 dynamodb = None
+sts_client = boto3.client('sts')
 
 suffix_start = 1 
 suffix_end = 10
@@ -149,13 +150,23 @@ def __get_dynamodb_table(event, dynamodb):
         [type]: [description]
     """
     if (is_pooled_deploy=='true'):
-        accesskey = event['requestContext']['authorizer']['accesskey']
-        secretkey = event['requestContext']['authorizer']['secretkey']
-        sessiontoken = event['requestContext']['authorizer']['sessiontoken']    
+        # Security Fix: Assume role using ARN and policy from authorizer context
+        # instead of using pre-generated credentials. This prevents credential exposure
+        # in logs and error messages while maintaining the same security model.
+        role_arn = event['requestContext']['authorizer']['roleArn']
+        iam_policy = event['requestContext']['authorizer']['iamPolicy']
+        
+        assumed_role = sts_client.assume_role(
+            RoleArn=role_arn,
+            RoleSessionName="tenant-aware-session",
+            Policy=iam_policy,
+        )
+        credentials = assumed_role["Credentials"]
+        
         dynamodb = boto3.resource('dynamodb',
-                aws_access_key_id=accesskey,
-                aws_secret_access_key=secretkey,
-                aws_session_token=sessiontoken
+                aws_access_key_id=credentials['AccessKeyId'],
+                aws_secret_access_key=credentials['SecretAccessKey'],
+                aws_session_token=credentials["SessionToken"]
                 )        
     else:
         if not dynamodb:

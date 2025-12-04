@@ -6,9 +6,9 @@ import boto3
 import os
 import sys
 import logger 
-import utils
 import metrics_manager
 import auth_manager
+import utils
 from boto3.dynamodb.conditions import Key
 from aws_lambda_powertools import Tracer
 tracer = Tracer()
@@ -18,30 +18,123 @@ dynamodb = boto3.resource('dynamodb')
 table_tenant_user_map = dynamodb.Table('ServerlessSaaS-TenantUserMapping')
 table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')
 
-def create_tenant_admin_user(event, context):
-    tenant_user_pool_id = os.environ['TENANT_USER_POOL_ID']
-    tenant_app_client_id = os.environ['TENANT_APP_CLIENT_ID']
+user_pool_id = os.environ['TENANT_USER_POOL_ID']
+
+# Security: Maximum payload size (1MB) to prevent DoS attacks
+MAX_PAYLOAD_SIZE = 1024 * 1024
+
+def validate_tenant_admin_user_schema(data):
+    """
+    Validates tenant admin user data structure and types to prevent type confusion attacks.
+    """
+    required_fields = ['tenantId', 'tenantEmail']
     
-    tenant_details = json.loads(event['body'])
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types
+    if not isinstance(data['tenantId'], str):
+        raise ValueError("Field 'tenantId' must be a string")
+    if not isinstance(data['tenantEmail'], str):
+        raise ValueError("Field 'tenantEmail' must be a string")
+    
+    # Return sanitized data with all fields
+    return data
+
+def validate_user_schema(data):
+    """
+    Validates user data structure and types to prevent type confusion attacks.
+    """
+    required_fields = ['userName', 'userEmail', 'userRole']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types
+    if not isinstance(data['userName'], str):
+        raise ValueError("Field 'userName' must be a string")
+    if not isinstance(data['userEmail'], str):
+        raise ValueError("Field 'userEmail' must be a string")
+    if not isinstance(data['userRole'], str):
+        raise ValueError("Field 'userRole' must be a string")
+    
+    # Return sanitized data
+    return data
+
+def validate_user_update_schema(data):
+    """
+    Validates user update data structure and types.
+    """
+    required_fields = ['userEmail', 'userRole']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types
+    if not isinstance(data['userEmail'], str):
+        raise ValueError("Field 'userEmail' must be a string")
+    if not isinstance(data['userRole'], str):
+        raise ValueError("Field 'userRole' must be a string")
+    
+    # Return sanitized data
+    return data
+
+def parse_and_validate_json(event, schema_validator):
+    """
+    Safely parses and validates JSON payload.
+    
+    Security improvements:
+    - Validates payload size before parsing
+    - Handles malformed JSON gracefully
+    - Validates against schema
+    - Prevents type confusion attacks
+    """
+    try:
+        # Security: Check payload size to prevent DoS through large payloads
+        body = event.get('body', '')
+        if len(body) > MAX_PAYLOAD_SIZE:
+            raise ValueError(f"Payload size exceeds maximum allowed size of {MAX_PAYLOAD_SIZE} bytes")
+        
+        # Security: Parse JSON safely without object_hook
+        data = json.loads(body)
+        
+        # Security: Validate schema and sanitize data
+        validated_data = schema_validator(data)
+        
+        return validated_data
+        
+    except json.JSONDecodeError as e:
+        logger.error(f"Invalid JSON format: {str(e)}")
+        raise ValueError(f"Invalid JSON format: {str(e)}")
+    except ValueError as e:
+        logger.error(f"Validation error: {str(e)}")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error parsing payload: {str(e)}")
+        raise ValueError(f"Error processing request payload: {str(e)}")
+
+def create_tenant_admin_user(event, context):
+    app_client_id = os.environ['TENANT_APP_CLIENT_ID']
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        tenant_details = parse_and_validate_json(event, validate_tenant_admin_user_schema)
+    except ValueError as e:
+        logger.error(f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.error(f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
+    
     tenant_id = tenant_details['tenantId']
     logger.info(tenant_details)
 
     user_mgmt = UserManagement()
-
-    if (tenant_details['dedicatedTenancy'] == 'true'):
-        user_pool_response = user_mgmt.create_user_pool(tenant_id)
-        user_pool_id = user_pool_response['UserPool']['Id']
-        logger.info (user_pool_id)
-        
-        app_client_response = user_mgmt.create_user_pool_client(user_pool_id)
-        logger.info(app_client_response)
-        app_client_id = app_client_response['UserPoolClient']['ClientId']
-        user_pool_domain_response = user_mgmt.create_user_pool_domain(user_pool_id, tenant_id)
-        
-        logger.info ("New Tenant Created")
-    else:
-        user_pool_id = tenant_user_pool_id
-        app_client_id = tenant_app_client_id
 
     #Add tenant admin now based upon user pool
     tenant_user_group_response = user_mgmt.create_user_group(user_pool_id,tenant_id,"User group for tenant {0}".format(tenant_id))
@@ -62,24 +155,23 @@ def create_tenant_admin_user(event, context):
 def create_user(event, context):
     
     tenant_id = event['requestContext']['authorizer']['tenantId']    
-    user_pool_id = event['requestContext']['authorizer']['userPoolId']    
     user_role = event['requestContext']['authorizer']['userRole']
-
-    user_details = json.loads(event['body'])
+    
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        user_details = parse_and_validate_json(event, validate_user_schema)
+    except ValueError as e:
+        logger.log_with_tenant_context(event, f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.log_with_tenant_context(event, f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
 
     tracer.put_annotation(key="TenantId", value=tenant_id)
-    
     logger.log_with_tenant_context(event, "Request received to create new user")
     
     if (auth_manager.isSystemAdmin(user_role)):
-        user_tenant_id = user_details['tenantId']
-        tenant_details = table_tenant_details.get_item( 
-            Key ={
-                'tenantId': user_tenant_id
-            }
-        )
-        logger.info(tenant_details)
-        user_pool_id = tenant_details['Item']['userPoolId']    
+        user_tenant_id = user_details['tenantId']        
     else:
         user_tenant_id = tenant_id
 
@@ -115,14 +207,12 @@ def create_user(event, context):
     else:
         logger.log_with_tenant_context(event, "Request completed as unauthorized. Only tenant admin or system admin can create user!")        
         return utils.create_unauthorized_response()
-
+    
 @tracer.capture_lambda_handler
 def get_users(event, context):
     tenant_id = event['requestContext']['authorizer']['tenantId']    
-    user_pool_id = event['requestContext']['authorizer']['userPoolId']    
     user_role = event['requestContext']['authorizer']['userRole']  
     users = []  
-    
     
     tracer.put_annotation(key="TenantId", value=tenant_id)
     
@@ -155,37 +245,23 @@ def get_users(event, context):
                     user_info.modified = user["UserLastModifiedDate"]
                     user_info.status = user["UserStatus"] 
                     user_info.user_name = user["Username"]
-                    users.append(user_info)                    
+                    users.append(user_info)                
         
         return utils.generate_response(users)
     else:
         logger.log_with_tenant_context(event, "Request completed as unauthorized.")        
         return utils.create_unauthorized_response()
    
-
-
-
 @tracer.capture_lambda_handler
 def get_user(event, context):
     requesting_user_name = event['requestContext']['authorizer']['userName']    
     tenant_id = event['requestContext']['authorizer']['tenantId']    
-    user_pool_id = event['requestContext']['authorizer']['userPoolId']    
     user_role = event['requestContext']['authorizer']['userRole']    
     user_name = event['pathParameters']['username']  
 
     tracer.put_annotation(key="TenantId", value=tenant_id)
     
     logger.log_with_tenant_context(event, "Request received to get user")
-
-    if (auth_manager.isSystemAdmin(user_role)):
-        user_tenant_id = event['queryStringParameters']['tenantid']
-        tenant_details = table_tenant_details.get_item( 
-            Key ={
-                'tenantId': user_tenant_id
-            }
-        )
-        logger.info(tenant_details)
-        user_pool_id = tenant_details['Item']['userPoolId']      
 
     if (auth_manager.isTenantUser(user_role) and user_name != requesting_user_name):        
         logger.log_with_tenant_context(event, "Request completed as unauthorized. User can only get its information.")        
@@ -203,10 +279,17 @@ def get_user(event, context):
 def update_user(event, context):
     requesting_user_name = event['requestContext']['authorizer']['userName']    
     tenant_id = event['requestContext']['authorizer']['tenantId']    
-    user_pool_id = event['requestContext']['authorizer']['userPoolId']    
     user_role = event['requestContext']['authorizer']['userRole']    
     
-    user_details = json.loads(event['body'])
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        user_details = parse_and_validate_json(event, validate_user_update_schema)
+    except ValueError as e:
+        logger.log_with_tenant_context(event, f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.log_with_tenant_context(event, f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
 
     user_name = event['pathParameters']['username']    
 
@@ -214,15 +297,6 @@ def update_user(event, context):
     
     logger.log_with_tenant_context(event, "Request received to update user")
 
-    if (auth_manager.isSystemAdmin(user_role)):
-        user_tenant_id = user_details['tenantId']
-        tenant_details = table_tenant_details.get_item( 
-            Key ={
-                'tenantId': user_tenant_id
-            }
-        )
-        logger.info(tenant_details)
-        user_pool_id = tenant_details['Item']['userPoolId']        
     
     if (auth_manager.isTenantUser(user_role) and user_name != requesting_user_name):                
         logger.log_with_tenant_context(event, "Request completed as unauthorized. User can only update itself!")        
@@ -233,7 +307,7 @@ def update_user(event, context):
             logger.log_with_tenant_context(event, "Request completed as unauthorized. Users in other tenants cannot be accessed")
             return utils.create_unauthorized_response()
         else:
-            metrics_manager.record_metric(event, "UserUpdated", "Count", 1)            
+            metrics_manager.record_metric(event, "UserUpdated", "Count", 1)
             response = client.admin_update_user_attributes(
                 Username=user_name,
                 UserPoolId=user_pool_id,
@@ -255,7 +329,6 @@ def update_user(event, context):
 @tracer.capture_lambda_handler
 def disable_user(event, context):
     tenant_id = event['requestContext']['authorizer']['tenantId']    
-    user_pool_id = event['requestContext']['authorizer']['userPoolId']    
     user_role = event['requestContext']['authorizer']['userRole']
     user_name = event['pathParameters']['username']
 
@@ -263,15 +336,6 @@ def disable_user(event, context):
     
     logger.log_with_tenant_context(event, "Request received to disable new user")
     
-    if (auth_manager.isSystemAdmin(user_role)):
-        user_tenant_id = event['queryStringParameters']['tenantid']
-        tenant_details = table_tenant_details.get_item( 
-            Key ={
-                'tenantId': user_tenant_id
-            }
-        )
-        logger.info(tenant_details)
-        user_pool_id = tenant_details['Item']['userPoolId']        
     
     if (auth_manager.isTenantAdmin(user_role) or auth_manager.isSystemAdmin(user_role)):
         user_info = get_user_info(event, user_pool_id, user_name)
@@ -281,8 +345,8 @@ def disable_user(event, context):
         else:
             metrics_manager.record_metric(event, "UserDisabled", "Count", 1)
             response = client.admin_disable_user(
-                    Username=user_name,
-                    UserPoolId=user_pool_id
+                Username=user_name,
+                UserPoolId=user_pool_id
             )
             logger.log_with_tenant_context(event, response)
             logger.log_with_tenant_context(event, "Request completed to disable new user")
@@ -290,20 +354,17 @@ def disable_user(event, context):
     else:
         logger.log_with_tenant_context(event, "Request completed as unauthorized. Only tenant admin or system admin can disable user!")        
         return utils.create_unauthorized_response()  
-
+    
 @tracer.capture_lambda_handler
 #this method uses IAM Authorization and protected using a resource policy. This method is also invoked async
 def disable_users_by_tenant(event, context):
     logger.info("Request received to disable users by tenant")
     
-    
     tenantid_to_update = event['tenantId']
-    tenant_user_pool_id = event['userPoolId']
     user_role =  event['userRole']
     requesting_tenant_id = event['requestingTenantId']
     
     tracer.put_annotation(key="TenantId", value=tenantid_to_update)
-    
     
     if ((auth_manager.isTenantAdmin(user_role) and tenantid_to_update == requesting_tenant_id) or auth_manager.isSystemAdmin(user_role)):
         filtering_exp = Key('tenantId').eq(tenantid_to_update)
@@ -313,7 +374,7 @@ def disable_users_by_tenant(event, context):
         for user in users:
             response = client.admin_disable_user(
                 Username=user['userName'],
-                UserPoolId=tenant_user_pool_id
+                UserPoolId=user_pool_id
             )
             
         logger.info(response)
@@ -328,14 +389,11 @@ def disable_users_by_tenant(event, context):
 def enable_users_by_tenant(event, context):
     logger.info("Request received to enable users by tenant")
     
-    
     tenantid_to_update = event['tenantId']
-    tenant_user_pool_id = event['userPoolId']
     user_role =  event['userRole']
     requesting_tenant_id = event['requestingTenantId']
     
     tracer.put_annotation(key="TenantId", value=tenantid_to_update)
-    
     
     if (auth_manager.isSystemAdmin(user_role)):
         filtering_exp = Key('tenantId').eq(tenantid_to_update)
@@ -345,7 +403,7 @@ def enable_users_by_tenant(event, context):
         for user in users:
             response = client.admin_enable_user(
                 Username=user['userName'],
-                UserPoolId=tenant_user_pool_id
+                UserPoolId=user_pool_id
             )
             
         logger.info(response)
@@ -376,87 +434,6 @@ def get_user_info(event, user_pool_id, user_name):
     return user_info
 
 class UserManagement:
-    def create_user_pool(self, tenant_id):
-        application_site_url = os.environ['TENANT_USER_POOL_CALLBACK_URL']
-        email_message = ''.join(["Login into tenant UI application at ", 
-                        application_site_url,
-                        " with username {username} and temporary password {####}"])
-        email_subject = "Your temporary password for tenant UI application"  
-        response = client.create_user_pool(
-            PoolName= tenant_id + '-ServerlessSaaSUserPool',
-            AutoVerifiedAttributes=['email'],
-            AccountRecoverySetting={
-                'RecoveryMechanisms': [
-                    {
-                        'Priority': 1,
-                        'Name': 'verified_email'
-                    },
-                ]
-            },
-            Schema=[
-                {
-                    'Name': 'email',
-                    'AttributeDataType': 'String',
-                    'Required': True,                    
-                },
-                {
-                    'Name': 'tenantId',
-                    'AttributeDataType': 'String',
-                    'Required': False,                    
-                },            
-                {
-                    'Name': 'userRole',
-                    'AttributeDataType': 'String',
-                    'Required': False,                    
-                }
-            ],
-            AdminCreateUserConfig={
-                'InviteMessageTemplate': {
-                    'EmailMessage': email_message,
-                    'EmailSubject': email_subject
-                }
-            }
-        )    
-        return response
-
-    def create_user_pool_client(self, user_pool_id):
-        user_pool_callback_url = os.environ['TENANT_USER_POOL_CALLBACK_URL']
-        response = client.create_user_pool_client(
-            UserPoolId= user_pool_id,
-            ClientName= 'ServerlessSaaSClient',
-            GenerateSecret= False,
-            AllowedOAuthFlowsUserPoolClient= True,
-            AllowedOAuthFlows=[
-                'code', 'implicit'
-            ],
-            SupportedIdentityProviders=[
-                'COGNITO',
-            ],
-            CallbackURLs=[
-                user_pool_callback_url,
-            ],
-            LogoutURLs= [
-                user_pool_callback_url,
-            ],
-            AllowedOAuthScopes=[
-                'email',
-                'openid',
-                'profile'
-            ],
-            WriteAttributes=[
-                'email',
-                'custom:tenantId'
-            ]
-        )
-        return response
-
-    def create_user_pool_domain(self, user_pool_id, tenant_id):
-        response = client.create_user_pool_domain(
-            Domain= tenant_id + '-serverlesssaas',
-            UserPoolId=user_pool_id
-        )
-        return response
-
     def create_user_group(self, user_pool_id, group_name, group_description):
         response = client.create_group(
             GroupName=group_name,

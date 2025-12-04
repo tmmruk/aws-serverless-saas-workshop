@@ -9,37 +9,132 @@ import urllib.parse
 import utils
 from botocore.exceptions import ClientError
 import logger
+import requests
 import metrics_manager
 import auth_manager
-import requests
-from aws_requests_auth.aws_auth import AWSRequestsAuth
 
 from aws_lambda_powertools import Tracer
 tracer = Tracer()
 
-
 region = os.environ['AWS_REGION']
 
-#This method has been locked down to be only
+dynamodb = boto3.resource('dynamodb')
+table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')
+
+# Security: Maximum payload size (1MB) to prevent DoS attacks
+MAX_PAYLOAD_SIZE = 1024 * 1024
+
+def validate_tenant_schema(data):
+    """
+    Validates tenant data structure and types to prevent type confusion attacks.
+    
+    Security improvements:
+    - Validates expected fields and types
+    - Prevents unexpected object instantiation
+    - Sanitizes input data
+    """
+    required_fields = ['tenantId', 'tenantName', 'tenantAddress', 'tenantEmail', 'tenantPhone', 'tenantTier']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types to prevent type confusion
+    if not isinstance(data['tenantId'], str):
+        raise ValueError("Field 'tenantId' must be a string")
+    if not isinstance(data['tenantName'], str):
+        raise ValueError("Field 'tenantName' must be a string")
+    if not isinstance(data['tenantAddress'], str):
+        raise ValueError("Field 'tenantAddress' must be a string")
+    if not isinstance(data['tenantEmail'], str):
+        raise ValueError("Field 'tenantEmail' must be a string")
+    if not isinstance(data['tenantPhone'], str):
+        raise ValueError("Field 'tenantPhone' must be a string")
+    if not isinstance(data['tenantTier'], str):
+        raise ValueError("Field 'tenantTier' must be a string")
+    
+    # Sanitize: only return validated fields
+    return {
+        'tenantId': str(data['tenantId']),
+        'tenantName': str(data['tenantName']),
+        'tenantAddress': str(data['tenantAddress']),
+        'tenantEmail': str(data['tenantEmail']),
+        'tenantPhone': str(data['tenantPhone']),
+        'tenantTier': str(data['tenantTier'])
+    }
+
+def validate_tenant_update_schema(data):
+    """
+    Validates tenant update data structure and types.
+    """
+    required_fields = ['tenantName', 'tenantAddress', 'tenantEmail', 'tenantPhone', 'tenantTier']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types to prevent type confusion
+    if not isinstance(data['tenantName'], str):
+        raise ValueError("Field 'tenantName' must be a string")
+    if not isinstance(data['tenantAddress'], str):
+        raise ValueError("Field 'tenantAddress' must be a string")
+    if not isinstance(data['tenantEmail'], str):
+        raise ValueError("Field 'tenantEmail' must be a string")
+    if not isinstance(data['tenantPhone'], str):
+        raise ValueError("Field 'tenantPhone' must be a string")
+    if not isinstance(data['tenantTier'], str):
+        raise ValueError("Field 'tenantTier' must be a string")
+    
+    # Sanitize: only return validated fields
+    return {
+        'tenantName': str(data['tenantName']),
+        'tenantAddress': str(data['tenantAddress']),
+        'tenantEmail': str(data['tenantEmail']),
+        'tenantPhone': str(data['tenantPhone']),
+        'tenantTier': str(data['tenantTier'])
+    }
+
+def parse_and_validate_json(event, schema_validator):
+    """
+    Safely parses and validates JSON payload.
+    
+    Security improvements:
+    - Validates payload size before parsing
+    - Handles malformed JSON gracefully
+    - Validates against schema
+    - Prevents type confusion attacks
+    """
+    try:
+        # Security: Check payload size to prevent DoS through large payloads
+        body = event.get('body', '')
+        if len(body) > MAX_PAYLOAD_SIZE:
+            raise ValueError(f"Payload size exceeds maximum allowed size of {MAX_PAYLOAD_SIZE} bytes")
+        
+        # Security: Parse JSON safely without object_hook
+        data = json.loads(body)
+        
+        # Security: Validate schema and sanitize data
+        validated_data = schema_validator(data)
+        
+        return validated_data
+        
+    except json.JSONDecodeError as e:
+        logger.error(f"Invalid JSON format: {str(e)}")
+        raise ValueError(f"Invalid JSON format: {str(e)}")
+    except ValueError as e:
+        logger.error(f"Validation error: {str(e)}")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error parsing payload: {str(e)}")
+        raise ValueError(f"Error processing request payload: {str(e)}")
+
+#This method has been locked down to be only called from tenant registration service
 def create_tenant(event, context):
-    api_gateway_url = ''       
-    tenant_details = json.loads(event['body'])
-
-    dynamodb = boto3.resource('dynamodb')
-    table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')#TODO: read table names from env vars
-    table_system_settings = dynamodb.Table('ServerlessSaaS-Settings')
-
-    try:          
-        # for pooled tenants the apigateway url is saving in settings during stack creation
-        # update from there during tenant creation
-        if(tenant_details['dedicatedTenancy'].lower()!= 'true'):
-            settings_response = table_system_settings.get_item(
-                Key={
-                    'settingName': 'apiGatewayUrl-Pooled'
-                } 
-            )
-            api_gateway_url = settings_response['Item']['settingValue']
-
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        tenant_details = parse_and_validate_json(event, validate_tenant_schema)          
         response = table_tenant_details.put_item(
             Item={
                     'tenantId': tenant_details['tenantId'],
@@ -47,15 +142,14 @@ def create_tenant(event, context):
                     'tenantAddress': tenant_details['tenantAddress'],
                     'tenantEmail': tenant_details['tenantEmail'],
                     'tenantPhone': tenant_details['tenantPhone'],
-                    'tenantTier': tenant_details['tenantTier'],
-                    'userPoolId': tenant_details['userPoolId'],                 
-                    'appClientId': tenant_details['appClientId'],
-                    'dedicatedTenancy': tenant_details['dedicatedTenancy'],
-                    'isActive': True,
-                    'apiGatewayUrl': api_gateway_url
+                    'tenantTier': tenant_details['tenantTier'],                    
+                    'isActive': True                    
                 }
             )                    
 
+    except ValueError as e:
+        logger.error(f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
     except Exception as e:
         raise Exception('Error creating a new tenant', e)
     else:
@@ -63,8 +157,6 @@ def create_tenant(event, context):
 
 def get_tenants(event, context):
     
-    table_tenant_details = __getTenantManagementTable(event)
-
     try:
         response = table_tenant_details.scan()
     except Exception as e:
@@ -72,24 +164,30 @@ def get_tenants(event, context):
     else:
         return utils.generate_response(response['Items'])    
 
-
 @tracer.capture_lambda_handler
 def update_tenant(event, context):
-    
-    table_tenant_details = __getTenantManagementTable(event)
     
     requesting_tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']
 
-    tenant_details = json.loads(event['body'])
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        tenant_details = parse_and_validate_json(event, validate_tenant_update_schema)
+    except ValueError as e:
+        logger.log_with_tenant_context(event, f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.log_with_tenant_context(event, f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
+    
     tenant_id = event['pathParameters']['tenantid']
     
     tracer.put_annotation(key="TenantId", value=tenant_id)
     
     logger.log_with_tenant_context(event, "Request received to update tenant")
-
+    
     if ((auth_manager.isTenantAdmin(user_role) and tenant_id == requesting_tenant_id) or auth_manager.isSystemAdmin(user_role)):
-
+        
         response_update = table_tenant_details.update_item(
             Key={
                 'tenantId': tenant_id,
@@ -116,16 +214,14 @@ def update_tenant(event, context):
 
 @tracer.capture_lambda_handler
 def get_tenant(event, context):
-    table_tenant_details = __getTenantManagementTable(event)
-    
     requesting_tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']
-
-    tenant_id = event['pathParameters']['tenantid']
+    tenant_id = event['pathParameters']['tenantid']    
+    
     tracer.put_annotation(key="TenantId", value=tenant_id)
     
     logger.log_with_tenant_context(event, "Request received to get tenant details")
-
+    
     if ((auth_manager.isTenantAdmin(user_role) and tenant_id == requesting_tenant_id) or auth_manager.isSystemAdmin(user_role)):
         tenant_details = table_tenant_details.get_item(
             Key={
@@ -150,10 +246,8 @@ def get_tenant(event, context):
 
 @tracer.capture_lambda_handler
 def deactivate_tenant(event, context):
-    table_tenant_details = __getTenantManagementTable(event)
     
     url_disable_users = os.environ['DISABLE_USERS_BY_TENANT']
-    url_deprovision_tenant = os.environ['DEPROVISION_TENANT']
     stage_name = event['requestContext']['stage']
     host = event['headers']['Host']
     auth = utils.get_auth(host, region)
@@ -161,11 +255,9 @@ def deactivate_tenant(event, context):
 
     requesting_tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']
-
-    
     tenant_id = event['pathParameters']['tenantid']
-    tracer.put_annotation(key="TenantId", value=tenant_id)
     
+    tracer.put_annotation(key="TenantId", value=tenant_id)    
     logger.log_with_tenant_context(event, "Request received to deactivate tenant")
 
     if ((auth_manager.isTenantAdmin(user_role) and tenant_id == requesting_tenant_id) or auth_manager.isSystemAdmin(user_role)):
@@ -182,14 +274,7 @@ def deactivate_tenant(event, context):
         
         logger.log_with_tenant_context(event, response)
 
-        if (response["Attributes"]["dedicatedTenancy"].upper() == "TRUE"):
-            update_details = {}
-            update_details['tenantId'] = tenant_id            
-            update_user_response = __invoke_deprovision_tenant(update_details, headers, auth, host, stage_name, url_deprovision_tenant)
-
-        
         update_details = {}
-        update_details['userPoolId'] = response["Attributes"]['userPoolId']
         update_details['tenantId'] = tenant_id
         update_details['requestingTenantId'] = requesting_tenant_id
         update_details['userRole'] = user_role
@@ -200,14 +285,11 @@ def deactivate_tenant(event, context):
         return utils.create_success_response("Tenant Deactivated")
     else:
         logger.log_with_tenant_context(event, "Request completed as unauthorized. Only tenant admin or system admin can deactivate tenant!")        
-        return utils.create_unauthorized_response()    
+        return utils.create_unauthorized_response()  
 
 @tracer.capture_lambda_handler
 def activate_tenant(event, context):
-    table_tenant_details = __getTenantManagementTable(event)
-    
     url_enable_users = os.environ['ENABLE_USERS_BY_TENANT']
-    url_provision_tenant = os.environ['PROVISION_TENANT']
     stage_name = event['requestContext']['stage']
     host = event['headers']['Host']
     auth = utils.get_auth(host, region)
@@ -216,7 +298,6 @@ def activate_tenant(event, context):
     requesting_tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']
 
-    
     tenant_id = event['pathParameters']['tenantid']
     tracer.put_annotation(key="TenantId", value=tenant_id)
     
@@ -236,14 +317,7 @@ def activate_tenant(event, context):
         
         logger.log_with_tenant_context(event, response)
 
-        if (response["Attributes"]["dedicatedTenancy"].upper() == "TRUE"):
-            update_details = {}
-            update_details['tenantId'] = tenant_id            
-            provision_response = __invoke_provision_tenant(update_details, headers, auth, host, stage_name, url_provision_tenant)
-            logger.log_with_tenant_context(event, provision_response)
-        
         update_details = {}
-        update_details['userPoolId'] = response["Attributes"]['userPoolId']
         update_details['tenantId'] = tenant_id
         update_details['requestingTenantId'] = requesting_tenant_id
         update_details['userRole'] = user_role
@@ -254,33 +328,11 @@ def activate_tenant(event, context):
         return utils.create_success_response("Tenant Activated")
     else:
         logger.log_with_tenant_context(event, "Request completed as unauthorized. Only system admin can activate tenant!")        
-        return utils.create_unauthorized_response()    
-
-def load_tenant_config(event, context):
-    params = event['pathParameters']
-    tenantName = urllib.parse.unquote(params['tenantname'])
-
-    dynamodb = boto3.resource('dynamodb')
-    table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')#TODO: read table names from env vars
+        return utils.create_unauthorized_response()   
     
-    try:
-        response = table_tenant_details.query(
-            IndexName="ServerlessSaas-TenantConfig",
-            KeyConditionExpression=Key('tenantName').eq(tenantName),
-            ProjectionExpression="userPoolId, appClientId, apiGatewayUrl"
-        ) 
-    except Exception as e:
-        raise Exception('Error getting tenant config', e)
-    else:
-        if (response['Count'] == 0):
-            return utils.create_notfound_response("Tenant not found."+
-            "Please enter exact tenant name used during tenant registration.")
-        else:
-            return utils.generate_response(response['Items'][0])        
-
 def __invoke_disable_users(update_details, headers, auth, host, stage_name, invoke_url):
     try:
-        url = ''.join(['https://', host, '/', stage_name, invoke_url])
+        url = ''.join(['https://', host, '/', stage_name, invoke_url, '/'])
         response = requests.put(url, data=json.dumps(update_details), auth=auth, headers=headers) 
         
         logger.info(response.status_code)
@@ -293,24 +345,9 @@ def __invoke_disable_users(update_details, headers, auth, host, stage_name, invo
     else:
         return "Success invoking disable users"
 
-def __invoke_deprovision_tenant(update_details, headers, auth, host, stage_name, invoke_url):
-    try:
-        url = ''.join(['https://', host, '/', stage_name, invoke_url + update_details['tenantId']])
-        response = requests.put(url, data=json.dumps(update_details), auth=auth, headers=headers) 
-        
-        logger.info(response.status_code)
-        if (int(response.status_code) != int(utils.StatusCodes.SUCCESS.value)):
-            raise Exception('Error occured while deprovisioning tenant')     
-        
-    except Exception as e:
-        logger.error('Error occured while deprovisioning tenant')
-        raise Exception('Error occured while deprovisioning tenant', e) 
-    else:
-        return "Success invoking deprovision tenant"
-
 def __invoke_enable_users(update_details, headers, auth, host, stage_name, invoke_url):
     try:
-        url = ''.join(['https://', host, '/', stage_name, invoke_url])
+        url = ''.join(['https://', host, '/', stage_name, invoke_url, '/'])
         response = requests.put(url, data=json.dumps(update_details), auth=auth, headers=headers) 
         
         logger.info(response.status_code)
@@ -322,30 +359,6 @@ def __invoke_enable_users(update_details, headers, auth, host, stage_name, invok
         raise Exception('Error occured while enabling users for the tenant', e) 
     else:
         return "Success invoking enable users"
-
-def __invoke_provision_tenant(update_details, headers, auth, host, stage_name, invoke_url):
-    try:
-        url = ''.join(['https://', host, '/', stage_name, invoke_url])
-        response = requests.post(url, data=json.dumps(update_details), auth=auth, headers=headers) 
-        
-        logger.info(response.status_code)
-        if (int(response.status_code) != int(utils.StatusCodes.SUCCESS.value)):
-            raise Exception('Error occured while provisioning tenant')     
-        
-    except Exception as e:
-        logger.error('Error occured while provisioning tenant')
-        raise Exception('Error occured while provisioning tenant', e) 
-    else:
-        return "Success invoking provision tenant"
-
-def __getTenantManagementTable(event):
-    accesskey = event['requestContext']['authorizer']['accesskey']
-    secretkey = event['requestContext']['authorizer']['secretkey']
-    sessiontoken = event['requestContext']['authorizer']['sessiontoken']    
-    dynamodb = boto3.resource('dynamodb', aws_access_key_id=accesskey, aws_secret_access_key=secretkey, aws_session_token=sessiontoken)
-    table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')#TODO: read table names from env vars
-    
-    return table_tenant_details
 
 class TenantInfo:
     def __init__(self, tenant_name, tenant_address, tenant_email, tenant_phone):

@@ -21,11 +21,120 @@ region = os.environ['AWS_REGION']
 dynamodb = boto3.resource('dynamodb')
 table_tenant_details = dynamodb.Table('ServerlessSaaS-TenantDetails')
 
+# Security: Maximum payload size (1MB) to prevent DoS attacks
+MAX_PAYLOAD_SIZE = 1024 * 1024
+
+def validate_tenant_schema(data):
+    """
+    Validates tenant data structure and types to prevent type confusion attacks.
+    
+    Security improvements:
+    - Validates expected fields and types
+    - Prevents unexpected object instantiation
+    - Sanitizes input data
+    """
+    required_fields = ['tenantId', 'tenantName', 'tenantAddress', 'tenantEmail', 'tenantPhone', 'tenantTier']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types to prevent type confusion
+    if not isinstance(data['tenantId'], str):
+        raise ValueError("Field 'tenantId' must be a string")
+    if not isinstance(data['tenantName'], str):
+        raise ValueError("Field 'tenantName' must be a string")
+    if not isinstance(data['tenantAddress'], str):
+        raise ValueError("Field 'tenantAddress' must be a string")
+    if not isinstance(data['tenantEmail'], str):
+        raise ValueError("Field 'tenantEmail' must be a string")
+    if not isinstance(data['tenantPhone'], str):
+        raise ValueError("Field 'tenantPhone' must be a string")
+    if not isinstance(data['tenantTier'], str):
+        raise ValueError("Field 'tenantTier' must be a string")
+    
+    # Sanitize: only return validated fields
+    return {
+        'tenantId': str(data['tenantId']),
+        'tenantName': str(data['tenantName']),
+        'tenantAddress': str(data['tenantAddress']),
+        'tenantEmail': str(data['tenantEmail']),
+        'tenantPhone': str(data['tenantPhone']),
+        'tenantTier': str(data['tenantTier'])
+    }
+
+def validate_tenant_update_schema(data):
+    """
+    Validates tenant update data structure and types.
+    """
+    required_fields = ['tenantName', 'tenantAddress', 'tenantEmail', 'tenantPhone', 'tenantTier']
+    
+    # Validate all required fields are present
+    for field in required_fields:
+        if field not in data:
+            raise ValueError(f"Missing required field: {field}")
+    
+    # Validate data types to prevent type confusion
+    if not isinstance(data['tenantName'], str):
+        raise ValueError("Field 'tenantName' must be a string")
+    if not isinstance(data['tenantAddress'], str):
+        raise ValueError("Field 'tenantAddress' must be a string")
+    if not isinstance(data['tenantEmail'], str):
+        raise ValueError("Field 'tenantEmail' must be a string")
+    if not isinstance(data['tenantPhone'], str):
+        raise ValueError("Field 'tenantPhone' must be a string")
+    if not isinstance(data['tenantTier'], str):
+        raise ValueError("Field 'tenantTier' must be a string")
+    
+    # Sanitize: only return validated fields
+    return {
+        'tenantName': str(data['tenantName']),
+        'tenantAddress': str(data['tenantAddress']),
+        'tenantEmail': str(data['tenantEmail']),
+        'tenantPhone': str(data['tenantPhone']),
+        'tenantTier': str(data['tenantTier'])
+    }
+
+def parse_and_validate_json(event, schema_validator):
+    """
+    Safely parses and validates JSON payload.
+    
+    Security improvements:
+    - Validates payload size before parsing
+    - Handles malformed JSON gracefully
+    - Validates against schema
+    - Prevents type confusion attacks
+    """
+    try:
+        # Security: Check payload size to prevent DoS through large payloads
+        body = event.get('body', '')
+        if len(body) > MAX_PAYLOAD_SIZE:
+            raise ValueError(f"Payload size exceeds maximum allowed size of {MAX_PAYLOAD_SIZE} bytes")
+        
+        # Security: Parse JSON safely without object_hook
+        data = json.loads(body)
+        
+        # Security: Validate schema and sanitize data
+        validated_data = schema_validator(data)
+        
+        return validated_data
+        
+    except json.JSONDecodeError as e:
+        logger.error(f"Invalid JSON format: {str(e)}")
+        raise ValueError(f"Invalid JSON format: {str(e)}")
+    except ValueError as e:
+        logger.error(f"Validation error: {str(e)}")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error parsing payload: {str(e)}")
+        raise ValueError(f"Error processing request payload: {str(e)}")
+
 #This method has been locked down to be only called from tenant registration service
 def create_tenant(event, context):
-    tenant_details = json.loads(event['body'])
-
-    try:          
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        tenant_details = parse_and_validate_json(event, validate_tenant_schema)          
         response = table_tenant_details.put_item(
             Item={
                     'tenantId': tenant_details['tenantId'],
@@ -38,6 +147,9 @@ def create_tenant(event, context):
                 }
             )                    
 
+    except ValueError as e:
+        logger.error(f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
     except Exception as e:
         raise Exception('Error creating a new tenant', e)
     else:
@@ -58,7 +170,16 @@ def update_tenant(event, context):
     requesting_tenant_id = event['requestContext']['authorizer']['tenantId']    
     user_role = event['requestContext']['authorizer']['userRole']
 
-    tenant_details = json.loads(event['body'])
+    try:
+        # Security: Added safe JSON parsing with schema validation
+        tenant_details = parse_and_validate_json(event, validate_tenant_update_schema)
+    except ValueError as e:
+        logger.log_with_tenant_context(event, f"Validation failed: {str(e)}")
+        return utils.create_error_response(str(e), 400)
+    except Exception as e:
+        logger.log_with_tenant_context(event, f"Error parsing request: {str(e)}")
+        return utils.create_error_response("Invalid request", 400)
+    
     tenant_id = event['pathParameters']['tenantid']
     
     tracer.put_annotation(key="TenantId", value=tenant_id)
